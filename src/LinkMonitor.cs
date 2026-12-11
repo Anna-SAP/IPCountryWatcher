@@ -51,6 +51,8 @@ namespace IPCountryWatcher
 
     internal sealed class LinkReading
     {
+        // When the measurement began.
+        public DateTime StartedUtc;
         public bool Proxied;
         public LinkAttempt[] Attempts;
         public TrafficSample Traffic;
@@ -127,17 +129,61 @@ namespace IPCountryWatcher
 
     internal sealed class SystemLinkEnvironment : ILinkEnvironment
     {
-        // The primary IP-lookup host: when it is unreachable this app's lookups fail too, so it
-        // is a fair target on networks that block 1.1.1.1 or 8.8.8.8.
         internal const string LookupHost = "ipv4.icanhazip.com";
+        // Every host whose answer the HTTPS rounds accept as proof of a connection, on both
+        // address families. The IPv4-only lookup host alone is not a fair witness: when IPv4 to
+        // it fails, the lookup falls back to ifconfig.me, which also answers over IPv6, and the
+        // egress is still confirmed.
+        internal static readonly string[] TargetHosts = { LookupHost, "ifconfig.me", "www.cloudflare.com" };
+        private const int ResolveTimeoutMilliseconds = 2500;
         private static readonly Uri LookupUri = new Uri("https://" + LookupHost + "/");
 
         public IPAddress[] ResolveTargets()
         {
+            // Side by side: one name that resolves slowly must not cost the others their answers.
+            var lookups = new Task<IPAddress[]>[TargetHosts.Length];
+            for (int i = 0; i < lookups.Length; i++)
+            {
+                string host = TargetHosts[i];
+                lookups[i] = Task.Run(() => Dns.GetHostAddresses(host));
+                ConnectivityTasks.ObserveFault(lookups[i]);
+            }
+            try { Task.WaitAll(lookups, ResolveTimeoutMilliseconds); }
+            catch (AggregateException) { /* Names that failed are skipped below. */ }
+            var resolved = new IPAddress[lookups.Length][];
+            bool any = false;
+            for (int i = 0; i < lookups.Length; i++)
+                if (lookups[i].Status == TaskStatus.RanToCompletion) { resolved[i] = lookups[i].Result; any = true; }
+            // No name resolved: keep the previous targets and let the caller retry soon.
+            if (!any) throw new SocketException((int)SocketError.TryAgain);
+            return SelectTargets(resolved);
+        }
+
+        // Per host, in order: its first IPv4 and its first IPv6 address.
+        internal static IPAddress[] SelectTargets(IPAddress[][] resolved)
+        {
             var result = new List<IPAddress>();
-            foreach (IPAddress address in Dns.GetHostAddresses(LookupHost))
-                if (address.AddressFamily == AddressFamily.InterNetwork && result.Count < 2) result.Add(address);
+            foreach (IPAddress[] addresses in resolved)
+            {
+                if (addresses == null) continue;
+                bool v4 = false, v6 = false;
+                foreach (IPAddress address in addresses)
+                {
+                    if (!IsRemote(address) || result.Contains(address)) continue;
+                    if (address.AddressFamily == AddressFamily.InterNetwork && !v4) { v4 = true; result.Add(address); }
+                    else if (address.AddressFamily == AddressFamily.InterNetworkV6 && !v6) { v6 = true; result.Add(address); }
+                }
+            }
             return result.ToArray();
+        }
+
+        // A hosts file or filtering DNS may answer with this machine itself, which would
+        // complete a handshake during any outage.
+        private static bool IsRemote(IPAddress address)
+        {
+            if (address.AddressFamily != AddressFamily.InterNetwork && address.AddressFamily != AddressFamily.InterNetworkV6) return false;
+            return !IPAddress.IsLoopback(address) && !address.Equals(IPAddress.Any) && !address.Equals(IPAddress.IPv6Any) &&
+                !address.IsIPv6LinkLocal && !address.IsIPv6Multicast;
         }
 
         public bool IsProxied(bool systemProxy)
@@ -211,6 +257,8 @@ namespace IPCountryWatcher
         // Typical handshake on this route, learned only while Healthy; -1 until known.
         internal double BaselineMs { get; private set; }
         internal DateTime DownSinceUtc { get; private set; }
+        // When Down was last entered, including a relapse out of Recovering.
+        internal DateTime DownEnteredUtc { get; private set; }
 
         // Percentage of failed rounds; 0 until ten rounds exist.
         internal int LossPercent
@@ -245,6 +293,14 @@ namespace IPCountryWatcher
             State = LinkState.Unknown;
         }
 
+        // Handshake time belongs to the target that answered: after a switch to another target
+        // the old baseline would read as a faster or slower line.
+        internal void ForgetTimings()
+        {
+            rtts.Clear();
+            BaselineMs = -1;
+        }
+
         internal LinkState Observe(bool ok, long rttMs, TimeSpan stall, DateTime now)
         {
             Push(outcomes, ok, Window);
@@ -273,6 +329,8 @@ namespace IPCountryWatcher
                     break;
             }
             if (State == LinkState.Down && previous != LinkState.Down && previous != LinkState.Recovering) DownSinceUtc = now;
+            // Also after the clock moved backwards, or no later lookup could ever check the report.
+            if (State == LinkState.Down && (previous != LinkState.Down || now < DownEnteredUtc)) DownEnteredUtc = now;
             // Learn from the median, not single samples, so a spike cannot drag the baseline up
             // before the median crosses the degradation threshold.
             if (ok && State == LinkState.Healthy)
@@ -307,7 +365,12 @@ namespace IPCountryWatcher
         internal static readonly TimeSpan ConfirmInterval = TimeSpan.FromMilliseconds(500);
         internal static readonly TimeSpan EnvironmentLifetime = TimeSpan.FromMinutes(5);
         internal static readonly TimeSpan EnvironmentRetry = TimeSpan.FromSeconds(30);
-        internal static readonly IPAddress[] FixedTargets = { IPAddress.Parse("1.1.1.1"), IPAddress.Parse("8.8.8.8") };
+        // Both address families: an IPv4 path that stops answering while IPv6 still carries
+        // traffic (or the reverse) is not a dead link.
+        internal static readonly IPAddress[] FixedTargets = {
+            IPAddress.Parse("1.1.1.1"), IPAddress.Parse("8.8.8.8"),
+            IPAddress.Parse("2606:4700:4700::1111"), IPAddress.Parse("2001:4860:4860::8888")
+        };
         private const int EnvironmentTimeoutMilliseconds = 3000;
         private readonly ILinkProbe probe;
         private readonly ITrafficCounters counters;
@@ -318,6 +381,8 @@ namespace IPCountryWatcher
         // that blocks 8.8.8.8 (or every target) from the start never looks "down".
         private readonly HashSet<IPAddress> eligible = new HashSet<IPAddress>();
         private IPAddress preferred;
+        // When a lookup begun after the current outage report reached a server; MaxValue if none.
+        private DateTime provenUtc = DateTime.MaxValue;
         private volatile IPAddress[] learned = new IPAddress[0];
         private volatile bool proxied;
         private volatile bool environmentStale = true;
@@ -341,6 +406,9 @@ namespace IPCountryWatcher
         internal LinkHealth Health { get { return health; } }
         internal TimeSpan Stall { get; private set; }
         internal bool Proxied { get { return proxied; } }
+        // An outage report was withdrawn and no target has answered since: the handshakes are
+        // failing on a network that demonstrably works, so they are not judged.
+        internal bool Disputed { get; private set; }
         internal TimeSpan Interval { get { return health.State == LinkState.Suspect ? ConfirmInterval : NormalInterval; } }
         // Completes when the latest proxy/target refresh has been applied.
         internal Task EnvironmentTask { get { return environmentTask; } }
@@ -366,7 +434,7 @@ namespace IPCountryWatcher
         internal async Task<LinkReading> MeasureAsync(bool systemProxy, DateTime now)
         {
             RefreshEnvironmentIfDue(systemProxy, now);
-            if (proxied) return new LinkReading { Proxied = true, Attempts = new LinkAttempt[0] };
+            if (proxied) return new LinkReading { StartedUtc = now, Proxied = true, Attempts = new LinkAttempt[0] };
             IPAddress[] order = Order();
             int timeout = TimeoutMilliseconds;
             var attempts = new List<LinkAttempt>();
@@ -391,7 +459,7 @@ namespace IPCountryWatcher
             ConnectivityTasks.ObserveFault(read);
             if (await Task.WhenAny(read, Task.Delay(EnvironmentTimeoutMilliseconds)).ConfigureAwait(false) == read &&
                 read.Status == TaskStatus.RanToCompletion) traffic = read.Result;
-            return new LinkReading { Attempts = attempts.ToArray(), Traffic = traffic };
+            return new LinkReading { StartedUtc = now, Attempts = attempts.ToArray(), Traffic = traffic };
         }
 
         internal LinkState Observe(LinkReading reading, DateTime now)
@@ -402,12 +470,16 @@ namespace IPCountryWatcher
                 // VPN up or down: neither old answers nor old round-trip times describe this route.
                 eligible.Clear();
                 preferred = null;
+                Disputed = false;
+                provenUtc = DateTime.MaxValue;
                 health.Forget();
             }
             if (reading.Proxied)
             {
                 // A direct handshake cannot speak for a proxied HTTPS path.
                 Stall = TimeSpan.Zero;
+                Disputed = false;
+                provenUtc = DateTime.MaxValue;
                 health.Forget();
                 return health.State;
             }
@@ -420,9 +492,41 @@ namespace IPCountryWatcher
             }
             foreach (LinkAttempt attempt in reading.Attempts) if (attempt.Success) eligible.Add(attempt.Address);
             if (fastest == null && !voted) return health.State;
+            if (fastest == null && health.State == LinkState.Down && reading.StartedUtc >= provenUtc)
+            {
+                // The network was shown to work and, asked again, the targets still stay silent:
+                // the outage was theirs, not the link's. Each must answer again before it may vote.
+                eligible.Clear();
+                preferred = null;
+                Stall = TimeSpan.Zero;
+                provenUtc = DateTime.MaxValue;
+                health.Forget();
+                Disputed = true;
+                return health.State;
+            }
             if (fastest != null)
-                preferred = reading.Attempts[0].Success ? reading.Attempts[0].Address : fastest.Address;
-            return health.Observe(fastest != null, fastest == null ? -1 : fastest.ElapsedMilliseconds, Stall, now);
+            {
+                IPAddress answering = reading.Attempts[0].Success ? reading.Attempts[0].Address : fastest.Address;
+                if (preferred != null && !answering.Equals(preferred)) health.ForgetTimings();
+                preferred = answering;
+                Disputed = false;
+            }
+            LinkState state = health.Observe(fastest != null, fastest == null ? -1 : fastest.ElapsedMilliseconds, Stall, now);
+            if (state != LinkState.Down) provenUtc = DateTime.MaxValue;
+            return state;
+        }
+
+        // The HTTPS rounds are the second witness. A lookup that began after the outage was
+        // reported and still reached a server proves the link carried traffic then; one begun
+        // earlier proves nothing, because its answer may have arrived before the link failed.
+        // The next handshake round settles which it was: targets that answer are a link
+        // recovering, targets still silent withdraw the report (Observe). True when the caller
+        // should measure again at once.
+        internal bool NoteLookupReached(DateTime lookupStartedUtc, DateTime now)
+        {
+            if (health.State != LinkState.Down || lookupStartedUtc < health.DownEnteredUtc) return false;
+            if (now < provenUtc) provenUtc = now;
+            return true;
         }
 
         private IPAddress[] Order()
