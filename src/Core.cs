@@ -438,6 +438,8 @@ namespace IPCountryWatcher
             Running = true;
             return Generation;
         }
+        // Brings the next round forward without discarding the one in flight.
+        public void Expedite(DateTime now) { if (now < DueUtc) DueUtc = now; }
         public bool IsCurrent(int generation) { return generation == Generation; }
         public void Complete(int generation, DateTime now, TimeSpan interval)
         {

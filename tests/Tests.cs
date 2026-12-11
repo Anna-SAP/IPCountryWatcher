@@ -95,6 +95,7 @@ namespace IPCountryWatcher
                 TrayRetentionExpiryTest();
                 TrayConnectivityTest();
                 TrayLinkTest();
+                TrayLinkFalseAlarmTest();
                 TrayFreshnessDuringRequestTest();
                 TrayFingerprintTest();
                 TrayVoiceTest();

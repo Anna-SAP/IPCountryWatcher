@@ -66,6 +66,8 @@ namespace IPCountryWatcher
             TunnelStallTests();
             LinkHealthTests();
             await LinkMonitorTests();
+            LinkTargetTests();
+            await DualStackLinkTests();
             LinkBadgeTests();
             IncidentJournalTests();
         }
@@ -212,6 +214,7 @@ namespace IPCountryWatcher
             Check("The first answer after an outage only starts recovery", health.Observe(true, 350, none, t.AddSeconds(9)) == LinkState.Recovering);
             Check("A miss during recovery continues the same outage",
                 health.Observe(false, -1, none, t.AddSeconds(11)) == LinkState.Down && health.DownSinceUtc == t.AddSeconds(7));
+            Check("A relapse is a new report for the lookup that checks it", health.DownEnteredUtc == t.AddSeconds(11));
             health.Observe(true, 350, none, t.AddSeconds(13));
             health.Observe(true, 350, none, t.AddSeconds(14));
             Check("Three quick answers are not yet a recovery", health.Observe(true, 350, none, t.AddSeconds(15)) == LinkState.Recovering);
@@ -244,6 +247,10 @@ namespace IPCountryWatcher
                 slow.Observe(true, 900, none, t.AddSeconds(8)) == LinkState.Degraded && Math.Abs(slow.BaselineMs - 350) < 1);
             for (int i = 9; i < 12; i++) state = slow.Observe(true, 350, none, t.AddSeconds(i));
             Check("Normal handshake times end the degradation", state == LinkState.Healthy);
+            for (int i = 12; i < 15; i++) slow.Observe(true, 900, none, t.AddSeconds(i));
+            slow.ForgetTimings();
+            Check("Another target's handshake time is learned anew instead of read as a slower line",
+                slow.Observe(true, 900, none, t.AddSeconds(15)) == LinkState.Healthy && slow.BaselineMs == 900);
             slow.Forget();
             Check("Forgetting a route clears state and baseline", slow.State == LinkState.Unknown && slow.BaselineMs == -1 && slow.MedianRttMs == -1);
         }
@@ -282,7 +289,8 @@ namespace IPCountryWatcher
                 state == LinkState.Suspect && monitor.Interval == LinkMonitor.ConfirmInterval);
             before = probe.CallCount;
             state = await LinkRound(monitor, t = t.AddMilliseconds(500));
-            Check("Confirmation asks every target at once", state == LinkState.Suspect && probe.CallCount == before + 3);
+            Check("Confirmation asks every target at once",
+                state == LinkState.Suspect && probe.CallCount == before + 1 + LinkMonitor.FixedTargets.Length);
             state = await LinkRound(monitor, t = t.AddMilliseconds(500));
             Check("Three confirmed misses mark the link down", state == LinkState.Down && monitor.Interval == LinkMonitor.NormalInterval);
             Check("Link summary carries numbers only", monitor.Summary().Contains("lossPct=") && !monitor.Summary().Contains("104.16") && !monitor.Summary().Contains("8.8"));
@@ -327,6 +335,105 @@ namespace IPCountryWatcher
             before = probe.CallCount;
             await LinkRound(monitor, t = t.AddSeconds(2));
             Check("A failed proxy check is retried after 30 seconds", !monitor.Proxied && probe.CallCount > before);
+        }
+
+        private static void LinkTargetTests()
+        {
+            var hosts = new List<string>(SystemLinkEnvironment.TargetHosts);
+            bool covered = true;
+            foreach (string url in LookupService.IpUrls) covered &= hosts.Contains(new Uri(url).Host);
+            foreach (string url in ConnectivityProbe.Urls) covered &= hosts.Contains(new Uri(url).Host);
+            Check("Every host whose answer confirms a connection is also a handshake target", covered);
+            bool v4 = false, v6 = false;
+            foreach (IPAddress address in LinkMonitor.FixedTargets)
+            { v4 |= address.AddressFamily == AddressFamily.InterNetwork; v6 |= address.AddressFamily == AddressFamily.InterNetworkV6; }
+            Check("Fixed handshake targets cover IPv4 and IPv6", v4 && v6);
+
+            IPAddress first = IPAddress.Parse("104.16.184.241"), dualV6 = IPAddress.Parse("2600:1901:0:b2bd::"),
+                dualV4 = IPAddress.Parse("34.160.111.145");
+            IPAddress[] picked = SystemLinkEnvironment.SelectTargets(new[] {
+                new[] { first, IPAddress.Parse("104.16.185.241") },
+                null,
+                new[] { IPAddress.IPv6Loopback, dualV6, IPAddress.Loopback, dualV4, IPAddress.Parse("2600:1901:0:b2be::"), first } });
+            Check("Each resolved host contributes its first IPv4 and first IPv6 address, in host order",
+                picked.Length == 3 && picked[0].Equals(first) && picked[1].Equals(dualV6) && picked[2].Equals(dualV4));
+            Check("A name that failed to resolve or points at this machine adds no target",
+                SystemLinkEnvironment.SelectTargets(new[] { null, new[] { IPAddress.Loopback, IPAddress.IPv6Loopback, IPAddress.Any } }).Length == 0);
+        }
+
+        // The reported false alarm: IPv4 handshakes stop being answered while the network, and
+        // the lookups that fall back to IPv6, keep working.
+        private static async Task DualStackLinkTests()
+        {
+            DateTime t = new DateTime(2026, 12, 11, 11, 41, 0, DateTimeKind.Utc);
+            IPAddress lookupV4 = IPAddress.Parse("104.16.184.241"), fallbackV6 = IPAddress.Parse("2600:1901:0:b2bd::");
+            Func<IPAddress, bool> onlyV6 = address => address.AddressFamily == AddressFamily.InterNetworkV6;
+            var probe = new FakeLinkProbe { Reachable = address => false, Rtt = 40 };
+            var traffic = new FakeTraffic();
+            var monitor = new LinkMonitor(probe, traffic, new FakeLinkEnvironment { Targets = new[] { lookupV4, fallbackV6 } });
+            await LinkRound(monitor, t = t.AddSeconds(2));
+            probe.Reachable = address => true;
+            LinkState state = LinkState.Unknown;
+            for (int i = 0; i < 4; i++) state = await LinkRound(monitor, t = t.AddSeconds(2));
+            Check("A dual-stack network starts on the IPv4 lookup host", state == LinkState.Healthy && probe.LastCall.Equals(lookupV4));
+
+            probe.Reachable = onlyV6;
+            probe.Rtt = 120;
+            bool calm = true;
+            for (int i = 0; i < 15; i++)
+            {
+                state = await LinkRound(monitor, t = t.AddSeconds(2));
+                calm &= state == LinkState.Healthy;
+            }
+            Check("IPv4 targets that stop answering are not an outage while IPv6 answers", calm);
+            Check("The answering IPv6 target becomes the one asked each round, with its own baseline",
+                onlyV6(probe.LastCall) && monitor.Health.BaselineMs == 120);
+
+            probe.Reachable = address => false;
+            traffic.Answer = false;
+            for (int i = 0; i < 3; i++) state = await LinkRound(monitor, t = t.AddMilliseconds(500));
+            DateTime downAt = t;
+            Check("A link that answers on neither address family is still reported down",
+                state == LinkState.Down && monitor.Health.DownEnteredUtc == downAt);
+
+            bool early = monitor.NoteLookupReached(downAt.AddMilliseconds(-1), t = t.AddSeconds(1));
+            state = await LinkRound(monitor, t = t.AddSeconds(1));
+            Check("A lookup begun before the outage was reported cannot withdraw it", !early && state == LinkState.Down && !monitor.Disputed);
+
+            // The outage ends: a lookup notices first, then the targets answer.
+            probe.Reachable = address => true;
+            traffic.Answer = true;
+            bool noted = monitor.NoteLookupReached(t, t = t.AddSeconds(1));
+            Check("A lookup that reached a server after the report asks for an immediate handshake round", noted && monitor.State == LinkState.Down);
+            state = await LinkRound(monitor, t);
+            Check("Targets that answer after such a lookup are a recovering link, not a withdrawn report",
+                state == LinkState.Recovering && !monitor.Disputed);
+            for (int i = 0; i < 4; i++) state = await LinkRound(monitor, t = t.AddSeconds(2));
+            Check("That recovery still has to hold before the link is healthy", state == LinkState.Healthy);
+
+            // The false alarm: every target goes quiet while lookups keep reaching their servers.
+            probe.Reachable = address => false;
+            for (int i = 0; i < 3; i++) state = await LinkRound(monitor, t = t.AddMilliseconds(500));
+            DateTime measuring = t.AddMilliseconds(100);
+            monitor.NoteLookupReached(t.AddMilliseconds(200), t = t.AddSeconds(1));
+            LinkReading inFlight = await monitor.MeasureAsync(true, measuring);
+            Check("A handshake round begun before the lookup finished cannot settle it", monitor.Observe(inFlight, t) == LinkState.Down);
+            state = await LinkRound(monitor, t);
+            Check("Targets still silent after a lookup reached its server withdraw the outage report",
+                state == LinkState.Unknown && monitor.Disputed);
+            for (int i = 0; i < 5; i++) state = await LinkRound(monitor, t = t.AddSeconds(2));
+            Check("Contradicted targets cannot report another outage until they answer again",
+                state == LinkState.Unknown && monitor.Disputed);
+
+            probe.Reachable = address => true;
+            state = await LinkRound(monitor, t = t.AddSeconds(2));
+            Check("An answering target ends the dispute", state == LinkState.Healthy && !monitor.Disputed && !monitor.NoteLookupReached(t, t));
+            probe.Reachable = address => false;
+            traffic.Answer = false;
+            for (int i = 0; i < 3; i++) state = await LinkRound(monitor, t = t.AddMilliseconds(500));
+            Check("Targets that answered again report the next real outage", state == LinkState.Down);
+            for (int i = 0; i < 5; i++) state = await LinkRound(monitor, t = t.AddSeconds(2));
+            Check("An outage no lookup contradicts stays reported", state == LinkState.Down && !monitor.Disputed);
         }
 
         private static void LinkBadgeTests()
@@ -385,7 +492,13 @@ namespace IPCountryWatcher
         {
             DateTime now = DateTime.UtcNow;
             int calls = 0, phase = 0, callsAtDown = 0, resetsAtDown = 0;
-            var lookup = new DelegateLookup { Handler = token => { Interlocked.Increment(ref calls); return Task.FromResult(Measured(now, ConnectivityHealth.Reachable)); } };
+            // A real outage: while the handshakes go unanswered (phases 1 and 2) the lookups fail too.
+            var lookup = new DelegateLookup { Handler = token => {
+                Interlocked.Increment(ref calls);
+                int at = Volatile.Read(ref phase);
+                return Task.FromResult(at == 1 || at == 2 ? Measured(now, ConnectivityHealth.Unreachable, false, false) :
+                    Measured(now, ConnectivityHealth.Reachable));
+            } };
             var probe = new FakeLinkProbe();
             var traffic = new FakeTraffic();
             var monitor = new LinkMonitor(probe, traffic, new FakeLinkEnvironment());
@@ -421,7 +534,7 @@ namespace IPCountryWatcher
                     else if (phase == 3 && context.VisibleLink == LinkState.Recovering)
                     { refreshed = pool.Resets > resetsAtDown; phase = 4; }
                     else if (phase == 4 && context.VisibleLink == LinkState.Healthy)
-                    { recovered = calls > callsAtDown; phase = 5; }
+                    { recovered = calls > callsAtDown && context.Current != null && context.Current.HasIp; phase = 5; }
                     if (phase == 5 || watch.ElapsedMilliseconds > 6000) { timer.Stop(); context.ExitThread(); }
                 };
                 timer.Start(); Application.Run(context);
@@ -438,7 +551,71 @@ namespace IPCountryWatcher
                 voice.Spoken[1] == "网络连接已恢复，出口在中国。");
             Check("Incident journal keeps the outage, its snapshot and duration without IPs",
                 journalText.Contains("->Down") && journalText.Contains("snapshot-begin") && journalText.Contains("recovered") &&
-                !journalText.Contains("8.8.8.8") && !journalText.Contains("1.1.1.1"));
+                !journalText.Contains("8.8.8.8") && !journalText.Contains("1.1.1.1") && !journalText.Contains("withdrawn"));
+        }
+
+        // The screenshot: lookups keep confirming an IPv6 egress while handshake targets go quiet.
+        private static void TrayLinkFalseAlarmTest()
+        {
+            DateTime now = DateTime.UtcNow;
+            const string egress = "2409:8934:1aaf:381f:78ec:e7b1:9311:f27b";
+            var lookup = new DelegateLookup { Handler = token => Task.FromResult(new Snapshot { Ip = egress, CountryCode = "CN",
+                Country = "中国", CheckedUtc = now, Connectivity = new ConnectivitySnapshot { Health = ConnectivityHealth.Reachable,
+                    CheckedUtc = now, Results = new ProbeResult[0] } }) };
+            var probe = new FakeLinkProbe();
+            var monitor = new LinkMonitor(probe, new FakeTraffic(), new FakeLinkEnvironment {
+                Targets = new[] { IPAddress.Parse("104.16.184.241"), IPAddress.Parse("2600:1901:0:b2bd::") } });
+            string folder = Path.Combine(Path.GetTempPath(), "IPCountryWatcher-tray-" + Guid.NewGuid().ToString("N"));
+            var journal = new IncidentJournal(folder, () => now);
+            var voice = new RecordingVoice();
+            var context = new TrayContext(lookup, new Settings { PollSeconds = 60, NotifyOnChange = false }, true, () => now,
+                voice, null, monitor, new FakePool(), journal);
+            int phase = 0, ticks = 0;
+            bool markedV4 = false, namedV4 = false, quietV4 = false, withdrawn = false, explained = false, relapsed = false;
+            var watch = Stopwatch.StartNew();
+            using (var timer = new System.Windows.Forms.Timer { Interval = 25 })
+            {
+                timer.Tick += (s, e) => {
+                    now = now.AddMilliseconds(250);
+                    bool red = context.VisibleBadge == ConnectionBadge.Unconfirmed || context.TooltipText.Contains("链路中断");
+                    if (phase == 0 && context.VisibleLink == LinkState.Healthy && context.VisibleBadge == ConnectionBadge.None)
+                    { probe.Reachable = address => address.AddressFamily == AddressFamily.InterNetworkV6; phase = 1; ticks = 0; }
+                    else if (phase == 1)
+                    {
+                        // Thirty simulated seconds without IPv4 answers.
+                        markedV4 |= red || context.VisibleLink != LinkState.Healthy;
+                        if (++ticks == 120)
+                        {
+                            namedV4 = context.TooltipText == "检测服务可达 · CN · " + egress && context.LinkText.Contains("正常");
+                            quietV4 = voice.Spoken.Count == 0;
+                            probe.Reachable = address => false; phase = 2;
+                        }
+                    }
+                    // No target answers at all, yet lookups begun afterwards keep reaching their servers.
+                    else if (phase == 2 && monitor.Disputed && context.VisibleLink == LinkState.Unknown)
+                    {
+                        withdrawn = context.VisibleBadge == ConnectionBadge.None && context.TooltipText == "检测服务可达 · CN · " + egress;
+                        explained = context.LinkText.Contains("暂不据此判断");
+                        phase = 3; ticks = 0;
+                    }
+                    else if (phase == 3)
+                    {
+                        relapsed |= red || context.VisibleLink != LinkState.Unknown;
+                        if (++ticks == 60) phase = 4;
+                    }
+                    if (phase == 4 || watch.ElapsedMilliseconds > 20000) { timer.Stop(); context.ExitThread(); }
+                };
+                timer.Start(); Application.Run(context);
+            }
+            context.Dispose();
+            string journalText = File.Exists(journal.FilePath) ? File.ReadAllText(journal.FilePath) : "";
+            try { Directory.Delete(folder, true); } catch (IOException) { }
+            Check("Real tray never marks the link while only IPv4 handshake targets stop answering", phase >= 2 && !markedV4);
+            Check("Real tray keeps naming the confirmed IPv6 egress as reachable, in silence", namedV4 && quietV4);
+            Check("An outage report contradicted by a later lookup is withdrawn from badge and tooltip", withdrawn && explained);
+            Check("Silent targets on a working network do not raise the outage again", phase == 4 && !relapsed);
+            Check("Incident journal records the withdrawn report without IPs",
+                journalText.Contains("->Down") && journalText.Contains("withdrawn") && !journalText.Contains("2409") && !journalText.Contains("104.16"));
         }
     }
 }

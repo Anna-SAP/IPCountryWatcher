@@ -42,6 +42,7 @@ namespace IPCountryWatcher
         private readonly LinkMonitor link;
         private DateTime linkDueUtc;
         private bool measuringLink;
+        private bool linkRecheck;
         private readonly IConnectionPool connections;
         private HttpTransport processTransport;
         private readonly INetworkFingerprint fingerprint;
@@ -132,7 +133,7 @@ namespace IPCountryWatcher
             menu.Items.Add(startupItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("关于", null, (s, e) => MessageBox.Show(
-                "IP 国旗监视器 " + Application.ProductVersion + "\n\n国旗表示出口国家；连接状态单独验证。\n黄色 !：待确认、复核中、部分可达、线路质量下降或国家缓存待更新。\n红色 ×：链路连续多轮无响应，或连续两轮所测连接未确认。\n地球：国家未知，不等于整个系统断网。\n\nIP：icanhazip / Cloudflare trace / ifconfig.me\n连接检测：Cloudflare trace / ifconfig.me\n链路：约每 2 秒一次 TCP 握手（icanhazip / 1.1.1.1 / 8.8.8.8，不发送数据）\n国家：ipwho.is / ipapi.co\n国旗：Flagpedia.net / flagcdn.com（已内嵌）\n\n这些服务会获知请求的公网 IP。\n检测结果仅代表本程序访问所测服务的路径，\n不能证明微信等其他应用或所有地址族正常。\n\n双击刷新；右键可导出连接诊断（含跨重启保留的事件日志）。",
+                "IP 国旗监视器 " + Application.ProductVersion + "\n\n国旗表示出口国家；连接状态单独验证。\n黄色 !：待确认、复核中、部分可达、线路质量下降或国家缓存待更新。\n红色 ×：链路连续多轮无响应，或连续两轮所测连接未确认。\n地球：国家未知，不等于整个系统断网。\n\nIP：icanhazip / Cloudflare trace / ifconfig.me\n连接检测：Cloudflare trace / ifconfig.me\n链路：约每 2 秒一次 TCP 握手（icanhazip / ifconfig.me / Cloudflare / 1.1.1.1 / 8.8.8.8，含 IPv4 与 IPv6，不发送数据）\n国家：ipwho.is / ipapi.co\n国旗：Flagpedia.net / flagcdn.com（已内嵌）\n\n这些服务会获知请求的公网 IP。\n检测结果仅代表本程序访问所测服务的路径，\n不能证明微信等其他应用或所有地址族正常。\n\n双击刷新；右键可导出连接诊断（含跨重启保留的事件日志）。",
                 "关于 IP 国旗监视器", MessageBoxButtons.OK, MessageBoxIcon.Information));
             menu.Items.Add("重启应用", null, (s, e) => Restart());
             menu.Items.Add("退出", null, (s, e) => ExitThread());
@@ -315,6 +316,7 @@ namespace IPCountryWatcher
             activeRequest = new CancellationTokenSource();
             var request = activeRequest;
             bool useProxy = settings.UseSystemProxy;
+            DateTime started = clock();
             status = "正在检查…";
             RenderState();
             try
@@ -322,7 +324,7 @@ namespace IPCountryWatcher
                 var result = await Task.Run(() => lookup.QueryAsync(useProxy, request.Token));
                 if (closing || !schedule.IsCurrent(generation)) return;
                 failures = result.HasIp || (result.Connectivity != null && result.Connectivity.Health != ConnectivityHealth.Unreachable) ? 0 : Math.Min(5, failures + 1);
-                Apply(result);
+                Apply(result, started);
             }
             catch (OperationCanceledException) { }
             catch (Exception)
@@ -330,7 +332,7 @@ namespace IPCountryWatcher
                 if (!closing && schedule.IsCurrent(generation))
                 {
                     failures = Math.Min(5, failures + 1);
-                    Apply(new Snapshot { Error = "查询发生异常，稍后自动重试", CheckedUtc = clock() });
+                    Apply(new Snapshot { Error = "查询发生异常，稍后自动重试", CheckedUtc = clock() }, started);
                 }
             }
             finally
@@ -349,14 +351,17 @@ namespace IPCountryWatcher
                 }
                 // An unresolved country must not wait for a long user-selected IP polling interval.
                 if (current != null && current.HasIp && (!current.HasCountry || current.CountryIsStale)) seconds = Math.Min(5, seconds);
+                // This round began before the fast loop reported its outage, so it could not check it.
+                if (link != null && link.State == LinkState.Down && started < link.Health.DownEnteredUtc) seconds = 0;
                 schedule.Complete(generation, clock(), TimeSpan.FromSeconds(seconds));
             }
         }
 
-        private void Apply(Snapshot result)
+        private void Apply(Snapshot result, DateTime started)
         {
             displayState.Accept(result);
             diagnostics.RecordResult(result);
+            CrossCheckLink(result, started);
             // A fully failed HTTPS round asks the fast loop for an immediate second opinion.
             if (link != null && result.Connectivity != null && result.Connectivity.Health == ConnectivityHealth.Unreachable)
                 linkDueUtc = DateTime.MinValue;
@@ -377,6 +382,27 @@ namespace IPCountryWatcher
                 if (changeSpoken) Speak(VoiceText.Change(change), balloon ? ChimeDelay : TimeSpan.Zero);
             }
             AnnounceConnection(changeSpoken);
+        }
+
+        // The two loops check each other. The handshake targets are only a sample of the network:
+        // when a lookup begun after the reported outage still reaches a server, "链路中断" beside
+        // that freshly confirmed IP would mislead. The targets are asked again at once; if they
+        // answer the link is recovering, if not the fast loop withdraws its report.
+        private void CrossCheckLink(Snapshot result, DateTime started)
+        {
+            if (link == null || !ReachedServer(result, started) || !link.NoteLookupReached(started, clock())) return;
+            linkRecheck = true;
+            linkDueUtc = DateTime.MinValue;
+        }
+
+        // A server answered during this round: the public IP is always queried anew, while a
+        // connectivity sample counts only when it was measured in this round rather than reused.
+        private static bool ReachedServer(Snapshot result, DateTime started)
+        {
+            if (result.HasIp) return true;
+            ConnectivitySnapshot checks = result.Connectivity;
+            if (checks == null || checks.Results == null || checks.CheckedUtc < started) return false;
+            return Array.Exists(checks.Results, probe => probe.Success);
         }
 
         // A spoken egress change already tells the user that the connection works again.
@@ -451,7 +477,8 @@ namespace IPCountryWatcher
                     long seconds = Math.Max(0, (long)(now - quality.DownSinceUtc).TotalSeconds);
                     return "链路：中断 " + seconds + " 秒" + (link.Stall >= LinkHealth.StallThreshold ? " · 只发出、无回包" : "");
                 case LinkState.Recovering: return "链路：恢复中，持续成功 6 秒后确认";
-                default: return link.Proxied ? "链路：系统代理生效，不做直连握手" : "链路：尚无目标应答，暂不判断";
+                default: return link.Proxied ? "链路：系统代理生效，不做直连握手" :
+                    link.Disputed ? "链路：握手目标无应答，但联网查询成功，暂不据此判断" : "链路：尚无目标应答，暂不判断";
             }
         }
 
@@ -459,6 +486,7 @@ namespace IPCountryWatcher
         {
             if (link == null || measuringLink || clock() < linkDueUtc) return;
             measuringLink = true;
+            linkRecheck = false;
             try
             {
                 LinkReading reading = await link.MeasureAsync(settings.UseSystemProxy, clock());
@@ -473,7 +501,8 @@ namespace IPCountryWatcher
             finally
             {
                 measuringLink = false;
-                linkDueUtc = clock().Add(link.Interval);
+                // A recheck requested while this round was in flight must not wait a full interval.
+                linkDueUtc = linkRecheck ? DateTime.MinValue : clock().Add(link.Interval);
             }
         }
 
@@ -488,6 +517,12 @@ namespace IPCountryWatcher
                 journal.Record("link", detail);
                 if (state == LinkState.Down) journal.RecordSnapshot(diagnostics.Records());
             }
+            if (previous == LinkState.Down && state == LinkState.Unknown && link.Disputed)
+            {
+                const string withdrawn = "outage report withdrawn: lookups reach their servers while every handshake target stays silent";
+                diagnostics.Record("incident", withdrawn);
+                if (journal != null) journal.Record("incident", withdrawn);
+            }
             if (previous == LinkState.Recovering && state == LinkState.Healthy)
             {
                 string outage = "down for " + Math.Max(0, (long)(clock() - link.Health.DownSinceUtc).TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture) + "s, recovered";
@@ -496,6 +531,9 @@ namespace IPCountryWatcher
             }
             // Connections opened before the outage may be half-open: confirm the egress on fresh ones.
             if (previous == LinkState.Down && state == LinkState.Recovering) RequestRefresh();
+            // Ask the HTTPS round for a second opinion now instead of at its next poll: its answer
+            // either agrees with the outage or withdraws it (CrossCheckLink).
+            if (state == LinkState.Down) schedule.Expedite(clock());
         }
 
         private static bool IsNotable(LinkState state) { return state != LinkState.Healthy && state != LinkState.Suspect; }
